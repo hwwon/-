@@ -1,0 +1,157 @@
+!DOCTYPE html
+html lang=ko
+head
+  meta charset=utf-8 
+  meta name=viewport content=width=device-width,initial-scale=1,viewport-fit=cover 
+  title용접 비드 실시간 판독title
+
+  !-- TF.js & Teachable Machine Helper --
+  script src=httpscdn.jsdelivr.netnpm@tensorflowtfjs@4.20.0disttf.min.jsscript
+  script src=httpscdn.jsdelivr.netnpm@teachablemachineimage@0.8.4distteachablemachine-image.min.jsscript
+
+  style
+    html, body {
+      margin 0; padding 0; height 100%;
+      background#000; color#fff; font-family system-ui, -apple-system, Segoe UI, Roboto, Arial;
+    }
+    #wrap {height100%; displayflex; align-itemscenter; justify-contentcenter; flex-directioncolumn; gap20px;}
+    #result {font-size 8vw; font-weight 800; text-aligncenter; line-height1.1;}
+    #hint   {opacity .5; font-size 3.5vw}
+     비디오캔버스는 화면에 안 보이도록 숨김 (디버깅 시 block으로 바꾸세요) 
+    video, canvas { displaynone; }
+    .bad    { color#ff4d4f; }    불합격 
+    .ok     { color#00e676; }    합격   
+    .warn   { color#ffcc00; }    경계   
+    button  { background#222; color#fff; border1px solid #444; padding10px 16px; border-radius10px; }
+  style
+head
+body
+  div id=wrap
+    div id=result로딩 중…div
+    div id=hint허용치(예 불합격≥60%)는 코드에서 변경 가능 · 전체화면 Fdiv
+    button id=flipBtn style=displaynone전·후면 전환button
+  div
+
+  !-- 숨김 처리된 입력출력 --
+  video id=video autoplay playsinline mutedvideo
+  canvas id=roi width=320 height=224canvas
+
+script
+(async () = {
+   ===== 1) 백엔드 지정 & 모델 로드 =====
+  await tf.setBackend('webgl');   성능 ↑
+  const modelURL = modelmodel.json;
+  const metadataURL = modelmetadata.json;
+  const model = await tmImage.load(modelURL, metadataURL);
+
+   ===== 2) 카메라 열기 (기본 후면) =====
+  let useRear = true;
+  const video = document.getElementById('video');
+  const constraints = (rear) = ({
+    audio false,
+    video {
+      facingMode rear  { exact environment }  user,
+      width { ideal 1280 },
+      height{ ideal 720  },
+      frameRate { ideal 30, max 60 }
+    }
+  });
+
+  async function openCamera(rear=true) {
+     기존 트랙 정리
+    if (video.srcObject) video.srcObject.getTracks().forEach(t = t.stop());
+    useRear = rear;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints(rear));
+      video.srcObject = stream;
+      await video.play();
+    } catch (e) {
+       iOS일부 기기에서 exact 실패 시 fallback
+      const stream = await navigator.mediaDevices.getUserMedia(constraints(false));
+      video.srcObject = stream; await video.play();
+      useRear = false;
+    }
+  }
+  await openCamera(true);
+
+   ===== 3) ROI(슬롯) 크롭 설정 =====
+   실제로는 물리적 마스크(슬롯)가 있으니 ROI는 중앙 좁은 띠만 사용
+   비드 약 150x15mm → 영상 중앙에서 세로 20% 높이의 스트립만 추출
+  const roiCanvas = document.getElementById('roi');
+  const rc = roiCanvas.getContext('2d');
+  function drawROI() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw  !vh) return;
+
+     중앙 스트립 ROI (필요시 값 조정)
+    const roiH = Math.round(vh  0.20);  세로 20%
+    const sx   = 0;
+    const sy   = Math.round((vh - roiH)  2);
+    const sw   = vw;
+    const sh   = roiH;
+
+     모델 입력 사이즈(TeachableMachine 기본 224x224)로 리사이즈
+    rc.drawImage(video, sx, sy, sw, sh, 0, 0, roiCanvas.width, roiCanvas.height);
+  }
+
+   ===== 4) 추론 & 표시 =====
+  const resultEl = document.getElementById('result');
+  const flipBtn  = document.getElementById('flipBtn');
+
+   임계값(예시) 불합격 확률이 0.60 이상이면 불합격
+  const FAIL_CLASS_NAMES = [75% 불합격, 65% 불합격, 80% 불합격];  실제 클래스명으로 교체 가능
+  const FAIL_THRESHOLD = 0.60;
+
+   노이즈 방지(지지치 고정) 이동평균 8프레임
+  const smoothN = 8;
+  let hist = [];
+
+  async function predictLoop() {
+    drawROI();
+    const preds = await model.predict(roiCanvas);
+
+     Top-1 찾기
+    let best = preds[0];
+    for (const p of preds) if (p.probability  best.probability) best = p;
+
+     이동평균으로 부드럽게
+    hist.push(best.probability);
+    if (hist.length  smoothN) hist.shift();
+    const avg = hist.reduce((a,b)=a+b,0)  hist.length;
+
+     표시 로직
+    const name = best.className;
+    const prob = avg;
+    const pct  = (prob  100).toFixed(1);
+
+    let cls = ok, text = `${name} ${pct}%`;
+    const isFailClass = FAIL_CLASS_NAMES.includes(name);
+    if (isFailClass && prob = FAIL_THRESHOLD) { cls=bad; }
+    else if (prob = 0.50 && !isFailClass)     { cls=ok; }
+    else                                       { cls=warn; }
+
+    resultEl.className = cls;
+    resultEl.textContent = `${name} (${pct}%)`;
+
+    requestAnimationFrame(predictLoop);
+  }
+   모델 워밍업 후 시작
+  await tf.nextFrame(); await tf.nextFrame();
+  predictLoop();
+
+   ===== 5) 단축키 & 전후면 전환 =====
+  document.addEventListener('keydown', (e)={
+    if (e.key.toLowerCase()==='f') {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+      else document.exitFullscreen();
+    }
+  });
+   환경에 따라 버튼 노출
+  if (MobiAndroidiPhonei.test(navigator.userAgent)) {
+    flipBtn.style.display = 'inline-block';
+    flipBtn.onclick = ()= openCamera(!useRear);
+  }
+})();
+script
+body
+html
